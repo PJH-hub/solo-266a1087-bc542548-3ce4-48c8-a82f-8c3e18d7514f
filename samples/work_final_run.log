@@ -1,0 +1,155 @@
+==> starting uvicorn on 127.0.0.1:8000 (BUILD_ROOT=/workspace/samples/build)
+==> service is healthy
+
+===== 0. regenerate sample set with make_samples.sh =====
+==> toolchain: gcc (Debian 12.2.0-14+deb12u1) 12.2.0 / GNU ar (GNU Binutils for Debian) 2.40
+==> compiling C objects
+==> creating GNU thin archives (member names are build-root relative)
+==> crafting byte-level negative fixtures
+negative fixtures written under /workspace/samples/build/lib
+  lib/bad_magic.a: 60 bytes
+  lib/lib_indirect_thin.a: 518 bytes
+  lib/lib_samename_thin.a: 312 bytes
+  lib/libbadobj_thin.a: 68 bytes
+  lib/libfw_thin.a: 792 bytes
+  lib/libmissing_thin.a: 228 bytes
+  lib/truncated_thin.a: 98 bytes
+==> performing the ORIGINAL links and capturing expected output
+/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/Scrt1.o
+/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/crti.o
+/usr/lib/gcc/x86_64-linux-gnu/12/crtbeginS.o
+main.o
+lib/libfw_thin.a
+lib/../obj/fw_indirect.o
+lib/../obj/chain/top.o
+lib/../obj/d2/util.o
+lib/../obj/d1/util.o
+lib/../obj/chain/mid.o
+lib/../obj/chain/leaf.o
+/usr/lib/gcc/x86_64-linux-gnu/12/libgcc.a
+/usr/lib/gcc/x86_64-linux-gnu/12/libgcc_s.so
+/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/libgcc_s.so.1
+/usr/lib/gcc/x86_64-linux-gnu/12/libgcc.a
+/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/libc.so
+/lib/x86_64-linux-gnu/libc.so.6
+/usr/lib/x86_64-linux-gnu/libc_nonshared.a
+/lib64/ld-linux-x86-64.so.2
+/usr/lib/x86_64-linux-gnu/libc_nonshared.a
+/lib64/ld-linux-x86-64.so.2
+/usr/lib/gcc/x86_64-linux-gnu/12/libgcc.a
+/usr/lib/gcc/x86_64-linux-gnu/12/libgcc_s.so
+/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/libgcc_s.so.1
+/usr/lib/gcc/x86_64-linux-gnu/12/libgcc.a
+/usr/lib/gcc/x86_64-linux-gnu/12/crtendS.o
+/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/crtn.o
+==> sample set ready
+    expected/fw.out        : FW_DEMO result=3111
+    expected/indirect.out  : INDIRECT result=111
+    expected/samename.out : SAMENAME result=1000 2000
+    thin archives:
+      /workspace/samples/build/lib/../obj/d2/util.o
+      /workspace/samples/build/lib/../obj/chain/leaf.o
+      /workspace/samples/build/lib/../obj/extra/unused.o
+      /workspace/samples/build/lib/../obj/d1/util.o
+      /workspace/samples/build/lib/../obj/chain/mid.o
+      /workspace/samples/build/lib/../obj/fw_indirect.o
+      /workspace/samples/build/lib/../obj/chain/top.o
+[PASS] make_samples.sh
+[PASS] fixture exists: build/main.o
+[PASS] fixture exists: build/lib/libfw_thin.a
+[PASS] fixture exists: build/lib/lib_indirect_thin.a
+[PASS] fixture exists: build/lib/lib_samename_thin.a
+[PASS] fixture exists: build/lib/bad_magic.a
+[PASS] fixture exists: build/lib/truncated_thin.a
+[PASS] fixture exists: build/lib/libmissing_thin.a
+[PASS] fixture exists: build/lib/libbadobj_thin.a
+[PASS] fixture exists: build/main_missing.o
+
+===== 1. FastAPI health =====
+[PASS] GET /healthz
+[PASS] container/host has GNU ar and gcc
+
+===== 2. original links against the thin archives =====
+[PASS] original flagship link succeeds
+[PASS] original flagship output matches expected/fw.out
+[PASS] original --trace link succeeds
+[PASS] flagship thin archive has 7 ordinary records
+
+===== 3. good scenario: indirect-reference =====
+[PASS] indirect-reference: HTTP 200
+[PASS] indirect-reference: body is a fat ar magic
+[PASS] indirect-reference: selected build-relative paths/order
+[PASS] indirect-reference: manifest output order == filtered thin record order
+[PASS] indirect-reference: output record count
+[PASS] indirect-reference: parsed output names/order match manifest
+[PASS] indirect-reference: every member bytes hash-match its source object
+[PASS] indirect-reference: `ar t` accepts packed archive
+[PASS] indirect-reference: `nm -s` reads symbol index
+[PASS] indirect-reference: relink with packed .a succeeds (build tree still in place)
+[PASS] indirect-reference: relinked program output matches original
+
+===== 3. good scenario: same-name-different-path =====
+[PASS] same-name-different-path: HTTP 200
+[PASS] same-name-different-path: body is a fat ar magic
+[PASS] same-name-different-path: selected build-relative paths/order
+[PASS] same-name-different-path: manifest output order == filtered thin record order
+[PASS] same-name-different-path: output record count
+[PASS] same-name-different-path: parsed output names/order match manifest
+[PASS] same-name-different-path: every member bytes hash-match its source object
+[PASS] same-name-different-path: `ar t` accepts packed archive
+[PASS] same-name-different-path: `nm -s` reads symbol index
+[PASS] same-name-different-path: relink with packed .a succeeds (build tree still in place)
+[PASS] same-name-different-path: relinked program output matches original
+[PASS] same-name: both util_d1 and util_d2 are in the packed index
+[PASS] same-name: two records share basename util.o but keep distinct paths
+
+===== 3. good scenario: flagship-mixed =====
+[PASS] flagship-mixed: HTTP 200
+[PASS] flagship-mixed: body is a fat ar magic
+[PASS] flagship-mixed: selected build-relative paths/order
+[PASS] flagship-mixed: manifest output order == filtered thin record order
+[PASS] flagship-mixed: output record count
+[PASS] flagship-mixed: parsed output names/order match manifest
+[PASS] flagship-mixed: every member bytes hash-match its source object
+[PASS] flagship-mixed: `ar t` accepts packed archive
+[PASS] flagship-mixed: `nm -s` reads symbol index
+[PASS] flagship-mixed: relink with packed .a succeeds (build tree still in place)
+[PASS] flagship-mixed: relinked program output matches original
+[PASS] ground-truth --trace extracted obj/d2/util.o
+[PASS] ground-truth --trace extracted obj/chain/leaf.o
+[PASS] ground-truth --trace extracted obj/d1/util.o
+[PASS] ground-truth --trace extracted obj/chain/mid.o
+[PASS] ground-truth --trace extracted obj/fw_indirect.o
+[PASS] ground-truth --trace extracted obj/chain/top.o
+[PASS] ground-truth --trace did NOT extract unused member
+
+===== 4. move original build directory away and relink =====
+[PASS] original build directory moved away
+[PASS] after move: direct relink with packed.a succeeds
+[PASS] after move: direct relinked output == original output
+[PASS] after move: `gcc main.o -L... -lpacked` succeeds
+[PASS] after move: -l relinked output == original output
+[PASS] packed archive is fat (no thin-external records)
+[PASS] build directory restored after move test
+
+===== 4b. absolute paths inside BUILD_ROOT =====
+[PASS] absolute in-root paths accepted by /analyze
+
+===== 5. error fixtures must report location/path and return no library =====
+[PASS] bad magic archive -> archive_bad_magic @offset 0
+[PASS] committed truncated thin lib -> archive_truncated with offset
+[PASS] missing required ghost.o -> required_object_missing with path
+[PASS] non-ELF member object -> object_invalid with path
+[PASS] path traversal entry -> path_outside_build_root
+[PASS] nonexistent entry -> bad_request
+[PASS] malformed JSON body -> 4xx without archive
+[PASS] all 36 systematic truncation cuts are rejected with a location
+
+===== 6. service still serves normal requests after errors =====
+[PASS] good request after error batch returns 200
+[PASS] recovery archive is valid fat ar
+[PASS] recovery manifest member count 6
+[report] /workspace/samples/work/e2e_report.json
+
+======================================================================
+E2E RESULT: ALL 77 CHECKS PASSED

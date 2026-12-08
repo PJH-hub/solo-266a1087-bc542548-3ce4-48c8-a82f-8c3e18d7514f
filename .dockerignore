@@ -1,0 +1,9 @@
+.git
+.gitignore
+*.md
+samples/build/
+samples/work/
+samples/expected/
+samples/build_moved_*/
+**/__pycache__/
+*.pyc

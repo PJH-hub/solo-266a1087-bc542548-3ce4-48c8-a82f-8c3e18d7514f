@@ -1,0 +1,14 @@
+# Exact closure verified end-to-end on the host (Python 3.11 / Debian 12,
+# binutils 2.40 / gcc 12.2) and used by the debian:bookworm Docker image.
+fastapi==0.115.6
+starlette==0.41.3
+pydantic==2.14.4
+pydantic-core==2.50.5
+annotated-types==0.8.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uvicorn==0.34.0
+anyio==4.16.0
+click==8.5.1
+h11==0.16.0
+idna==3.21

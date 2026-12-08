@@ -1,0 +1,46 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fw-thin-packager:latest
+    container_name: fw-thin-packager-api
+    environment:
+      # The request paths are resolved inside this directory. The sample
+      # generator populates ./samples/build on the host and the verifier
+      # renames it during the move-away test.
+      BUILD_ROOT: /samples/build
+    ports:
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      - ./samples:/samples:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).status == 200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      start_period: 15s
+      retries: 20
+    restart: unless-stopped
+
+  # One-shot end-to-end sample runner. It rebuilds the sample tree, drives
+  # the HTTP API, performs the build-directory move/relink proof and exercises
+  # every negative fixture. Run with:
+  #   docker compose --profile verify run --rm verifier
+  verifier:
+    image: fw-thin-packager:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fw-thin-packager-verifier
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_BASE_URL: http://api:8000
+      BUILD_ROOT: /samples/build
+      PYTHONPATH: /app
+    volumes:
+      - ./samples:/samples
+    working_dir: /samples
+    command: ["python3", "/samples/verify_e2e.py", "--base-url", "http://api:8000"]
+    profiles: ["verify"]
