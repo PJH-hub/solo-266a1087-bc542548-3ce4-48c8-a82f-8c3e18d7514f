@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 from .errors import PackagingError
-from .packager import analyze
+from .packager import package_to_file
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,21 +31,18 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        result = analyze(args.build_root, args.entry, args.thin)
+        manifest = package_to_file(args.build_root, args.entry, args.thin, args.out)
     except PackagingError as exc:
         print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2), file=sys.stderr)
         return 2
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(result.archive_bytes)
     if args.manifest:
         Path(args.manifest).write_text(
-            json.dumps(result.manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-    m = result.manifest
+    m = manifest
     print(
-        f"wrote {out} ({m['output']['size_bytes']} bytes, "
+        f"wrote {args.out} ({m['output']['size_bytes']} bytes, "
         f"{m['output']['member_count']} members, sha256={m['output']['sha256']})"
     )
     for mem in m["members"]:

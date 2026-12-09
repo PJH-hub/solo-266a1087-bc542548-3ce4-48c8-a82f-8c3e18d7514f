@@ -6,6 +6,8 @@ toolchain when available; the format tests are pure byte craft and always run.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import shutil
 import subprocess
@@ -16,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app import arfmt  # noqa: E402
+from app import arfmt, packager  # noqa: E402
 from app.errors import ArchiveMagic, ArchiveTruncated  # noqa: E402
 from app.packager import analyze  # noqa: E402
 
@@ -96,6 +98,39 @@ class ArFormatTests(unittest.TestCase):
         m = parsed.ordinary_members()[0]
         self.assertEqual(m.data, b"abc")
         self.assertEqual(m.header_offset + 60 + 3 + 1, len(out) or m.header_offset + 64)
+
+    def test_streaming_writer_matches_inmemory_bytes(self) -> None:
+        """The chunk/callback streaming writer must emit the identical image."""
+        members = [
+            arfmt.OutputMember(name="obj/d2/util.o", data=b"\x7fELF" + b"x" * 100,
+                               symbols=["util_d2"]),  # even
+            arfmt.OutputMember(name="odd.o", data=b"abc", symbols=["odd_sym", "extra"]),  # odd
+            arfmt.OutputMember(name="chain/top.o", data=b"\x7fELF-top" + b"y" * 7,
+                               symbols=["chain_top"]),  # odd
+        ]
+        expected = arfmt.write_fat_archive(members)
+
+        entries = [
+            arfmt.ArchiveEntry(name=m.name, size=len(m.data), symbols=m.symbols,
+                               mode=m.mode, mtime=m.mtime, uid=m.uid, gid=m.gid)
+            for m in members
+        ]
+        sink = io.BytesIO()
+
+        def copy_payload(i: int, _entry: arfmt.ArchiveEntry, fh: io.BytesIO) -> int:
+            # Stream in 7-byte chunks, like the file-backed copy path.
+            data = members[i].data
+            for start in range(0, len(data), 7):
+                fh.write(data[start:start + 7])
+            return len(data)
+
+        total = arfmt.write_streaming_archive(sink, entries, copy_payload)
+        streamed = sink.getvalue()
+        self.assertEqual(total, len(expected))
+        self.assertEqual(streamed, expected)
+        parsed = arfmt.parse_archive(streamed)
+        self.assertEqual([m.name for m in parsed.ordinary_members()],
+                         [m.name for m in members])
 
 
 @unittest.skipUnless(shutil.which("gcc") and shutil.which("ar"), "GNU toolchain required")
@@ -179,6 +214,60 @@ class PackagerIntegrationTests(unittest.TestCase):
             self.assertEqual(run2.returncode, 3)
         finally:
             os.rename(moved, self.tmp)
+
+    def test_stage_package_streams_to_file_with_matching_sha_and_cleanup(self) -> None:
+        (self.tmp / "main.c").write_text(
+            "int a(void); int b(void); int main(void){ return a()+b(); }\n")
+        (self.tmp / "d1" / "u.c").write_text("int a(void){ return 1; }\n")
+        (self.tmp / "d2" / "u.c").write_text("int b(void){ return 2; }\n")
+        self._cc("main.c", self.tmp / "main.o")
+        self._cc("d1/u.c", self.tmp / "d1" / "u.o")
+        self._cc("d2/u.c", self.tmp / "d2" / "u.o")
+        subprocess.run(["ar", "rcT", str(self.tmp / "lib" / "t.a"),
+                        "d2/u.o", "d1/u.o"], cwd=self.tmp, check=True)
+
+        stage = self.tmp / "stage"
+        old_stage_env = os.environ.get("PACK_STAGE_DIR")
+        os.environ["PACK_STAGE_DIR"] = str(stage)
+        try:
+            staged = packager.stage_package(self.tmp, "main.o", "lib/t.a")
+            try:
+                self.assertTrue(staged.path.is_file())
+                body = staged.path.read_bytes()
+                self.assertEqual(body[:8], arfmt.AR_MAGIC_FAT)
+                body_sha = hashlib.sha256(body).hexdigest()
+                # The staging digest, the manifest digest and the actual file
+                # bytes must all agree (the HTTP SHA header uses this value).
+                self.assertEqual(staged.sha256, body_sha)
+                self.assertEqual(staged.manifest["output"]["sha256"], body_sha)
+                self.assertEqual(staged.size_bytes, len(body))
+                self.assertEqual(staged.manifest["output"]["member_count"], 2)
+                # The staged archive is independently parseable and links.
+                parsed = arfmt.parse_archive(body)
+                self.assertEqual([m.name for m in parsed.ordinary_members()],
+                                 ["d2/u.o", "d1/u.o"])
+                binp = self.tmp / "stage_prog"
+                link = subprocess.run(["gcc", str(self.tmp / "main.o"), str(staged.path),
+                                      "-o", str(binp)], capture_output=True, text=True)
+                self.assertEqual(link.returncode, 0, link.stderr)
+                run = subprocess.run([str(binp)], capture_output=True)
+                self.assertEqual(run.returncode, 3)
+            finally:
+                packager.remove_stage_file(staged.path)
+            self.assertFalse(staged.path.exists())
+            self.assertEqual(list(stage.glob("fwpack-*.a")), [])
+        finally:
+            if old_stage_env is None:
+                os.environ.pop("PACK_STAGE_DIR", None)
+            else:
+                os.environ["PACK_STAGE_DIR"] = old_stage_env
+
+        # The file-output helper used by the CLI produces the same contract.
+        out_a = self.tmp / "cli" / "packed.a"
+        manifest = packager.package_to_file(self.tmp, "main.o", "lib/t.a", out_a)
+        self.assertTrue(out_a.is_file())
+        self.assertEqual(manifest["output"]["sha256"],
+                         hashlib.sha256(out_a.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":

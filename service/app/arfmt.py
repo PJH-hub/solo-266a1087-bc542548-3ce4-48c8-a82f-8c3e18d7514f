@@ -20,10 +20,11 @@ such as ``obj/d2/util.o`` and duplicate basenames unambiguous.
 
 from __future__ import annotations
 
+import io
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Callable, Sequence
 
 from .errors import ArchiveHeader, ArchiveMagic, ArchiveTruncated, ArchiveFormat
 
@@ -434,23 +435,48 @@ def _ar_header(
     return header
 
 
-def write_fat_archive(members: list[OutputMember]) -> bytes:
-    """Serialize ``members`` as a valid GNU-format normal (fat) ar archive.
+@dataclass
+class ArchiveEntry:
+    """One output archive member; payload is supplied by a copy callback."""
 
-    Member order is the order of the input list (the caller passes the
-    selected members in original-library order). A GNU ``/`` symbol index and
-    a ``//`` long-name table are generated.
-    """
+    name: str
+    size: int
+    symbols: list[str]
+    mode: int = 0o644
+    mtime: int = 0
+    uid: int = 0
+    gid: int = 0
+
+
+@dataclass
+class ArchiveLayout:
+    long_blob: bytes
+    long_refs: list[int]
+    sym_data: bytes
+    sym_data_len: int
+    sym_data_padded: int
+    long_header_off: int
+    long_data_off: int
+    long_data_padded: int
+    first_member_off: int
+    member_offsets: list[int]
+    total_size: int
+
+
+def build_archive_layout(entries: Sequence[ArchiveEntry]) -> ArchiveLayout:
+    """Compute all absolute offsets and the small ``/`` and ``//`` payloads."""
     # Long-name table: every member name encoded as ``name/\n``.
     long_blob = bytearray()
     long_refs: list[int] = []
-    for m in members:
+    for m in entries:
         long_refs.append(len(long_blob))
         long_blob += m.name.encode("utf-8") + b"/\n"
     long_blob = bytes(long_blob)
 
-    symbol_count = sum(len(m.symbols) for m in members)
-    sym_names_blob = b"".join(s.encode("utf-8") + b"\x00" for m in members for s in m.symbols)
+    symbol_count = sum(len(m.symbols) for m in entries)
+    sym_names_blob = b"".join(
+        s.encode("utf-8") + b"\x00" for m in entries for s in m.symbols
+    )
     sym_data_len = 4 + 4 * symbol_count + len(sym_names_blob)
 
     # Layout (all offsets absolute in the output image).
@@ -464,9 +490,9 @@ def write_fat_archive(members: list[OutputMember]) -> bytes:
 
     member_offsets: list[int] = []
     cursor = first_member_off
-    for m in members:
+    for m in entries:
         member_offsets.append(cursor)
-        cursor += HEADER_SIZE + len(m.data) + (len(m.data) & 1)
+        cursor += HEADER_SIZE + m.size + (m.size & 1)
     total_size = cursor
 
     if symbol_count >= 0x100000000 or any(o >= 0x100000000 for o in member_offsets):
@@ -476,47 +502,129 @@ def write_fat_archive(members: list[OutputMember]) -> bytes:
             location={"type": "writer", "max_offset": max(member_offsets or [0])},
         )
 
-    out = bytearray()
-    out += AR_MAGIC_FAT
-
     # --- / symbol table (offsets per symbol, flattened in member order) ---
     sym_data = bytearray()
     sym_data += struct.pack(">I", symbol_count)
-    for i, m in enumerate(members):
+    for i, m in enumerate(entries):
         for _sym in m.symbols:
             sym_data += struct.pack(">I", member_offsets[i])
     sym_data += sym_names_blob
+    sym_data = bytes(sym_data)
     if len(sym_data) != sym_data_len:
         raise ArchiveFormat("internal error: symbol table length mismatch")
-    out += _ar_header(b"/" + b" " * (NAME_FIELD - 1), sym_data_len, mode=0)
-    out += sym_data
-    if sym_data_len & 1:
-        out += b"\n"
+
+    return ArchiveLayout(
+        long_blob=long_blob,
+        long_refs=long_refs,
+        sym_data=sym_data,
+        sym_data_len=sym_data_len,
+        sym_data_padded=sym_data_padded,
+        long_header_off=long_header_off,
+        long_data_off=long_data_off,
+        long_data_padded=long_data_padded,
+        first_member_off=first_member_off,
+        member_offsets=member_offsets,
+        total_size=total_size,
+    )
+
+
+def write_archive_tables(fh: BinaryIO, layout: ArchiveLayout) -> None:
+    """Write the fat magic plus the generated ``/`` and ``//`` records."""
+    fh.write(AR_MAGIC_FAT)
+
+    # --- / symbol table ---
+    fh.write(_ar_header(b"/" + b" " * (NAME_FIELD - 1), layout.sym_data_len, mode=0))
+    fh.write(layout.sym_data)
+    if layout.sym_data_len & 1:
+        fh.write(b"\n")
 
     # --- // long-name table ---
-    out += _ar_header(b"//" + b" " * (NAME_FIELD - 2), len(long_blob), blank_numerics=True)
-    out += long_blob
-    if len(long_blob) & 1:
-        out += b"\n"
+    fh.write(_ar_header(
+        b"//" + b" " * (NAME_FIELD - 2), len(layout.long_blob), blank_numerics=True))
+    fh.write(layout.long_blob)
+    if len(layout.long_blob) & 1:
+        fh.write(b"\n")
 
-    # --- member records (name via /<offset> into //) ---
-    for i, m in enumerate(members):
-        ref_text = f"/{long_refs[i]}"
-        name_field = ref_text.encode("ascii") + b" " * (NAME_FIELD - len(ref_text))
-        out += _ar_header(
+
+def write_member_record_header(fh: BinaryIO, entry: ArchiveEntry, long_ref: int) -> None:
+    """Write one ordinary member's 60-byte header (name via ``/<offset>``)."""
+    ref_text = f"/{long_ref}"
+    name_field = ref_text.encode("ascii") + b" " * (NAME_FIELD - len(ref_text))
+    fh.write(
+        _ar_header(
             name_field,
-            len(m.data),
+            entry.size,
+            mtime=entry.mtime,
+            uid=entry.uid,
+            gid=entry.gid,
+            mode=entry.mode if entry.mode else 0o644,
+        )
+    )
+
+
+def write_streaming_archive(
+    fh: BinaryIO,
+    entries: Sequence[ArchiveEntry],
+    copy_payload: Callable[[int, ArchiveEntry, BinaryIO], int],
+) -> int:
+    """Serialize ``entries`` to ``fh`` without assembling the image in RAM.
+
+    ``copy_payload(index, entry, fh)`` copies exactly ``entry.size`` payload
+    bytes to ``fh`` (chunked file I/O in the caller) and returns the count.
+    Odd payloads get the standard single-byte ``\\n`` alignment padding.
+    Returns the expected total archive size.
+    """
+    layout = build_archive_layout(entries)
+    write_archive_tables(fh, layout)
+
+    for i, entry in enumerate(entries):
+        write_member_record_header(fh, entry, layout.long_refs[i])
+        copied = copy_payload(i, entry, fh)
+        if copied != entry.size:
+            raise ArchiveFormat(
+                f"member {entry.name!r}: payload copy produced {copied} bytes but the "
+                f"ar size field declares {entry.size}",
+                location={"type": "writer", "member": entry.name,
+                          "copied_bytes": copied, "declared_size": entry.size},
+            )
+        if entry.size & 1:
+            fh.write(b"\n")
+
+    return layout.total_size
+
+
+def write_fat_archive(members: list[OutputMember]) -> bytes:
+    """Serialize ``members`` as a valid GNU-format normal (fat) ar archive.
+
+    Member order is the order of the input list (the caller passes the
+    selected members in original-library order). A GNU ``/`` symbol index and
+    a ``//`` long-name table are generated. This in-memory entry point is used
+    by unit tests and the small-request analysis path; the HTTP large-file
+    path uses :func:`write_streaming_archive` directly against a staging file.
+    """
+    entries = [
+        ArchiveEntry(
+            name=m.name,
+            size=len(m.data),
+            symbols=m.symbols,
+            mode=m.mode,
             mtime=m.mtime,
             uid=m.uid,
             gid=m.gid,
-            mode=m.mode if m.mode else 0o644,
         )
-        out += m.data
-        if len(m.data) & 1:
-            out += b"\n"
+        for m in members
+    ]
+    out = io.BytesIO()
 
-    if len(out) != total_size:
+    def copy_payload(i: int, _entry: ArchiveEntry, fh: BinaryIO) -> int:
+        data = members[i].data
+        fh.write(data)
+        return len(data)
+
+    total_size = write_streaming_archive(out, entries, copy_payload)
+    result = out.getvalue()
+    if len(result) != total_size:
         raise ArchiveFormat(
-            f"internal error: writer produced {len(out)} bytes, expected {total_size}"
+            f"internal error: writer produced {len(result)} bytes, expected {total_size}"
         )
-    return bytes(out)
+    return result

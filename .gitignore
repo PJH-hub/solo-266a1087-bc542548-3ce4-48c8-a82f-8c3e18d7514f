@@ -11,5 +11,13 @@ samples/work/
 samples/expected/
 samples/build_moved_*/
 
+# Large (~160 MiB) calibration fixture and bench artifacts
+# (samples/tools/make_large_fixture.py + run_large_bench.py)
+samples/large-build/
+samples/work-large/
+
+# Local Python dependency target (host verification without pip/venv)
+.pydeps/
+
 # Local logs
 *.log

@@ -6,7 +6,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    BUILD_ROOT=/samples/build
+    BUILD_ROOT=/samples/build \
+    PACK_STAGE_DIR=/tmp/fw-pack-stage \
+    MALLOC_ARENA_MAX=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

@@ -14,26 +14,41 @@ The returned archive lists the chosen members in the *original library
 order* (the set is the exact transitive closure the original link needed).
 Same-basename objects living in different directories are distinct records
 with distinct backing files and are both retained.
+
+Memory strategy (the 160 MiB-objects / 128 MiB-address-space incident)
+----------------------------------------------------------------------
+Selection never holds member payloads: each thin backing object is parsed
+with the bounded streaming ELF reader (only headers/symbol tables) and its
+bytes are copied straight from the backing file into a staged output file in
+1 MiB chunks while both the member and the whole-archive SHA-256 are computed
+on the fly. The HTTP layer serves that staging file with ``FileResponse``
+(64 KiB send chunks) and deletes it afterwards, so the process address space
+stays flat regardless of the total size of the selected objects.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from . import arfmt
-from .elfread import ElfInfo, parse_elf_bytes
+from .elfread import ElfInfo, parse_elf_bytes, parse_elf_file
 from .errors import (
     ObjectInvalid,
     PathSafety,
     RequiredObjectMissing,
     RequestValidation,
 )
+
+COPY_CHUNK = 1 << 20  # 1 MiB copy/hash buffer: bounded resident memory
 
 
 @dataclass
@@ -42,10 +57,13 @@ class MemberPlan:
     order_index: int  # index among ordinary records in archive order
     display_name: str
     resolved_path: Path | None
+    # Inline payload for fat-input members (already inside the parsed image);
+    # None for file-backed thin members, whose bytes are streamed on demand.
     content: bytes | None
     elf: ElfInfo | None
     provider_symbols: list[str]
     source_sha256: str | None
+    payload_size: int = 0
     missing: bool = False
     selected: bool = False
     pulled_by: list[str] = field(default_factory=list)
@@ -54,8 +72,30 @@ class MemberPlan:
 
 @dataclass
 class PackageResult:
+    """Back-compat in-memory result (used by tests and the CLI helper)."""
+
     archive_bytes: bytes
     manifest: dict[str, Any]
+
+
+@dataclass
+class StagedPackage:
+    """A normal archive already streamed to a temporary staging file."""
+
+    path: Path
+    manifest: dict[str, Any]
+    size_bytes: int
+    sha256: str
+    stage_seconds: float
+
+
+@dataclass
+class Selection:
+    manifest: dict[str, Any]
+    plans: list[MemberPlan]
+    selected: list[MemberPlan]
+    root: Path
+    thin_resolved: Path
 
 
 def _sha256(data: bytes) -> str:
@@ -128,7 +168,54 @@ def _record_header_fields(member: arfmt.ArMember) -> dict[str, int]:
     }
 
 
-def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> PackageResult:
+def stage_dir() -> Path:
+    """Directory used for streamed output archives (override via ``PACK_STAGE_DIR``)."""
+    configured = os.environ.get("PACK_STAGE_DIR", "").strip()
+    if configured:
+        path = Path(configured)
+    else:
+        path = Path(tempfile.gettempdir()) / "fw-packager-stage"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def sweep_stale_stage(max_age_seconds: float = 3600.0) -> int:
+    """Best-effort removal of leftover ``fwpack-*.a`` staging files.
+
+    Runs at service startup so a previous killed process cannot accumulate
+    temporary archives forever. Files newer than ``max_age_seconds`` are left
+    alone (they may belong to a live peer).
+    """
+    removed = 0
+    try:
+        directory = stage_dir()
+        cutoff = time.time() - max_age_seconds
+        for entry in directory.glob("fwpack-*.a"):
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
+
+
+def remove_stage_file(path: str | Path) -> None:
+    """Response background-task cleanup."""
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Selection (symbol closure) — no payload buffering
+# ---------------------------------------------------------------------------
+
+
+def select_package(build_root: str | Path, entry_path: str, thin_archive_path: str) -> Selection:
     root = Path(build_root)
     if not root.is_dir():
         raise RequestValidation(
@@ -155,12 +242,8 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
             location={"type": "path", "path": str(thin_resolved)},
         )
 
-    try:
-        entry_bytes = entry_resolved.read_bytes()
-    except OSError as exc:
-        raise ObjectInvalid(f"cannot read entry object {entry_resolved}: {exc}",
-                            location={"type": "path", "path": str(entry_resolved)}) from exc
-    entry_elf = parse_elf_bytes(entry_bytes, str(entry_resolved))
+    # The entry is conventionally small; parse it with the bounded reader too.
+    entry_elf = parse_elf_file(entry_resolved)
 
     try:
         archive_bytes = thin_resolved.read_bytes()
@@ -173,6 +256,7 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
 
     plans: list[MemberPlan] = []
     for idx, rec in enumerate(records):
+        index_symbols = list(archive.index_names_by_offset.get(rec.header_offset, []))
         plan = MemberPlan(
             record=rec,
             order_index=idx,
@@ -180,13 +264,14 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
             resolved_path=None,
             content=rec.data if not rec.thin_external else None,
             elf=None,
-            provider_symbols=list(archive.index_names_by_offset.get(rec.header_offset, [])),
+            provider_symbols=index_symbols,
             source_sha256=None,
+            payload_size=rec.size if not rec.thin_external else 0,
         )
 
         if not rec.thin_external and rec.data is not None:
-            # Fat input: the member payload is inline.
-            plan.content = rec.data
+            # Fat input: the member payload is inline in the parsed image.
+            plan.payload_size = len(rec.data)
             plan.source_sha256 = _sha256(rec.data)
             plan.elf = parse_elf_bytes(rec.data, rec.name)
             plan.provider_symbols = list(plan.elf.defined_globals)
@@ -202,17 +287,19 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
                           "archive_offset": rec.header_offset, "member_name": rec.name},
             )
         if resolved.is_file():
+            # Bounded streaming ELF parse: large calibration sections are not
+            # read into memory here; the bytes are copied later during staging.
             try:
-                content = resolved.read_bytes()
+                plan.elf = parse_elf_file(resolved)
+                plan.payload_size = resolved.stat().st_size
+            except ObjectInvalid:
+                raise
             except OSError as exc:
                 raise ObjectInvalid(
                     f"cannot read thin member {rec.name}: {exc}",
                     location={"type": "path", "path": str(resolved),
                               "archive_offset": rec.header_offset},
                 ) from exc
-            plan.content = content
-            plan.source_sha256 = _sha256(content)
-            plan.elf = parse_elf_bytes(content, str(resolved))
             plan.provider_symbols = list(plan.elf.defined_globals)
         else:
             # Missing backing file. The archive's own symbol index still tells
@@ -280,17 +367,6 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
     # Output order = original archive order (not extraction order).
     selected_in_order = [p for p in plans if p.selected]
 
-    out_members = [
-        arfmt.OutputMember(
-            name=p.display_name,
-            data=p.content or b"",
-            symbols=p.provider_symbols,
-            **_record_header_fields(p.record),
-        )
-        for p in selected_in_order
-    ]
-    packed = arfmt.write_fat_archive(out_members)
-
     manifest: dict[str, Any] = {
         "schema": "fw-thin-packager-manifest/1",
         "build_root": str(root),
@@ -309,8 +385,9 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
             "format": "gnu-ar",
             "kind": "fat",
             "member_count": len(selected_in_order),
-            "size_bytes": len(packed),
-            "sha256": _sha256(packed),
+            "size_bytes": 0,  # filled by the streaming builder
+            "sha256": None,    # filled by the streaming builder
+            "streaming": True,
         },
         "members": [
             {
@@ -324,8 +401,8 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
                 ),
                 "archive_offset": p.record.header_offset,
                 "record_size_field": p.record.size,
-                "object_size": len(p.content or b""),
-                "sha256": p.source_sha256,
+                "object_size": p.payload_size,
+                "sha256": None,  # filled while streaming the payload
                 "symbols": p.provider_symbols,
                 "pulled_by": p.pulled_by,
                 "extraction_pass": p.extraction_pass,
@@ -354,7 +431,196 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
             "output_order": [p.display_name for p in selected_in_order],
         },
     }
-    return PackageResult(archive_bytes=packed, manifest=manifest)
+    return Selection(
+        manifest=manifest,
+        plans=plans,
+        selected=selected_in_order,
+        root=root,
+        thin_resolved=thin_resolved,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Streaming archive construction
+# ---------------------------------------------------------------------------
+
+
+class _HashingSink:
+    """File-like wrapper that hashes every byte written to the archive."""
+
+    def __init__(self, underlying: BinaryIO) -> None:
+        self._underlying = underlying
+        self._hasher = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:
+        self._hasher.update(data)
+        return self._underlying.write(data)
+
+    def flush(self) -> None:
+        self._underlying.flush()
+
+    @property
+    def sha256(self) -> str:
+        return self._hasher.hexdigest()
+
+
+def _copy_plan_payload(plan: MemberPlan, sink: BinaryIO) -> tuple[int, str]:
+    """Copy one selected member's original bytes to ``sink``; hash them.
+
+    Thin members are streamed from their backing ``.o`` file in bounded
+    chunks. Fat-inline members use the bytes already parsed from the input
+    archive. The member bytes are copied verbatim (no transformation).
+    """
+    member_hasher = hashlib.sha256()
+    copied = 0
+
+    if plan.resolved_path is not None and plan.record.thin_external:
+        try:
+            with plan.resolved_path.open("rb") as src:
+                while True:
+                    chunk = src.read(COPY_CHUNK)
+                    if not chunk:
+                        break
+                    sink.write(chunk)
+                    member_hasher.update(chunk)
+                    copied += len(chunk)
+        except OSError as exc:
+            raise ObjectInvalid(
+                f"cannot stream thin member {plan.display_name} from {plan.resolved_path}: {exc}",
+                location={"type": "path", "path": str(plan.resolved_path),
+                          "archive_offset": plan.record.header_offset},
+            ) from exc
+    elif plan.content is not None:
+        data = plan.content
+        for start in range(0, len(data), COPY_CHUNK):
+            chunk = data[start : start + COPY_CHUNK]
+            sink.write(chunk)
+            member_hasher.update(chunk)
+            copied += len(chunk)
+    else:  # pragma: no cover - closure rejects missing plans before build
+        raise ObjectInvalid(
+            f"selected member {plan.display_name!r} has no readable payload",
+            location={"type": "path",
+                      "path": str(plan.resolved_path) if plan.resolved_path else None,
+                      "archive_offset": plan.record.header_offset},
+        )
+
+    if copied != plan.payload_size:
+        raise ObjectInvalid(
+            f"member {plan.display_name!r} changed size during packaging: "
+            f"record/stat size {plan.payload_size}, copied {copied}",
+            location={"type": "path",
+                      "path": str(plan.resolved_path) if plan.resolved_path else None,
+                      "archive_offset": plan.record.header_offset},
+        )
+    return copied, member_hasher.hexdigest()
+
+
+def build_selection_archive(selection: Selection, sink: BinaryIO) -> int:
+    """Write the selected members as a fat GNU ar archive to ``sink``.
+
+    Fills ``selection.manifest["output"]`` and each member's ``sha256``.
+    Returns the total archive size. Wrap ``sink`` in :class:`_HashingSink` to
+    obtain the whole-archive SHA-256 of exactly the bytes written.
+    """
+    entries = [
+        arfmt.ArchiveEntry(
+            name=p.display_name,
+            size=p.payload_size,
+            symbols=p.provider_symbols,
+            **_record_header_fields(p.record),
+        )
+        for p in selection.selected
+    ]
+    member_manifests = selection.manifest["members"]
+    if len(member_manifests) != len(selection.selected):  # pragma: no cover
+        raise RuntimeError("manifest/selection member count mismatch")
+
+    def copy_payload(index: int, entry: arfmt.ArchiveEntry, out: BinaryIO) -> int:
+        plan = selection.selected[index]
+        copied, member_sha = _copy_plan_payload(plan, out)
+        member_manifests[index]["sha256"] = member_sha
+        plan.source_sha256 = member_sha
+        return copied
+
+    total = arfmt.write_streaming_archive(sink, entries, copy_payload)
+    selection.manifest["output"]["size_bytes"] = total
+    # The sink may be a _HashingSink; its ``sha256`` is a property returning
+    # the digest string (a plain file/BytesIO has no such attribute).
+    sha_value = getattr(sink, "sha256", None)
+    if isinstance(sha_value, str):
+        selection.manifest["output"]["sha256"] = sha_value
+    elif callable(sha_value):  # pragma: no cover - alternate sink protocol
+        selection.manifest["output"]["sha256"] = sha_value()
+    return total
+
+
+def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> PackageResult:
+    """Full selection + in-memory archive build (CLI/tests/``/analyze``).
+
+    The selection itself is streaming; only the final assembled archive bytes
+    are held (small sample workloads). The HTTP ``/package`` path uses
+    :func:`stage_package` to stay bounded at 160 MiB scale.
+    """
+    selection = select_package(build_root, entry_path, thin_archive_path)
+    buf = io.BytesIO()
+    hashing = _HashingSink(buf)
+    build_selection_archive(selection, hashing)
+    packed = buf.getvalue()
+    if selection.manifest["output"]["sha256"] is None:
+        selection.manifest["output"]["sha256"] = _sha256(packed)
+    return PackageResult(archive_bytes=packed, manifest=selection.manifest)
+
+
+def package_to_file(
+    build_root: str | Path,
+    entry_path: str,
+    thin_archive_path: str,
+    out_path: str | Path,
+) -> dict[str, Any]:
+    """Stream the packaged archive directly to ``out_path`` (CLI)."""
+    selection = select_package(build_root, entry_path, thin_archive_path)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("wb") as fh:
+        hashing = _HashingSink(fh)
+        build_selection_archive(selection, hashing)
+        fh.flush()
+    return selection.manifest
+
+
+def stage_package(
+    build_root: str | Path,
+    entry_path: str,
+    thin_archive_path: str,
+) -> StagedPackage:
+    """Select and stream the archive into a temporary staging file.
+
+    The file is the exact response body; the returned manifest carries the
+    matching output SHA-256 (computed over the same byte stream).
+    """
+    started = time.monotonic()
+    selection = select_package(build_root, entry_path, thin_archive_path)
+    directory = stage_dir()
+    fd, raw_name = tempfile.mkstemp(prefix="fwpack-", suffix=".a", dir=str(directory))
+    staged = Path(raw_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            hashing = _HashingSink(fh)
+            size = build_selection_archive(selection, hashing)
+            fh.flush()
+            os.fsync(fh.fileno())
+        digest = hashing.sha256
+    except BaseException:
+        remove_stage_file(staged)
+        raise
+    return StagedPackage(
+        path=staged,
+        manifest=selection.manifest,
+        size_bytes=size,
+        sha256=digest,
+        stage_seconds=time.monotonic() - started,
+    )
 
 
 def manifest_header_value(manifest: dict[str, Any]) -> str:
